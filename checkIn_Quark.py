@@ -7,11 +7,15 @@ and the newer captured-URL format are supported.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import os
 import random
 import re
 import sys
 import time
+import urllib.parse
 from typing import Callable
 from urllib.parse import unquote, urlparse
 
@@ -31,10 +35,152 @@ class QuarkAPIError(RuntimeError):
     """Raised when the Quark API cannot complete a sign-in operation."""
 
 
-def send(title: str, message: str) -> None:
-    """Print a notification-compatible summary."""
+def _env(name: str) -> str:
+    """Read an ``Ocn__``-prefixed environment variable."""
 
-    print(f"{title}:\n{message}")
+    return (os.getenv(name) or "").strip()
+
+
+def _dingtalk_sign(secret: str) -> tuple[str, str]:
+    """Build DingTalk signed query params (timestamp & sign) for 加签 robots."""
+
+    timestamp = str(round(time.time() * 1000))
+    string_to_sign = f"{timestamp}\n{secret}"
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        string_to_sign.encode("utf-8"),
+        digestmod=hashlib.sha256,
+    ).digest()
+    sign = urllib.parse.quote_plus(base64.b64encode(digest))
+    return timestamp, sign
+
+
+class Notifier:
+    """Send the sign-in report to every configured notification channel.
+
+    Only ``Ocn__``-prefixed variables are recognised.  Each channel is
+    independent: if a variable is missing it is skipped silently, and a
+    failed send never aborts the main sign-in flow.
+    """
+
+    def __init__(self, session: requests.Session | None = None) -> None:
+        self.session = session or requests.Session()
+
+    # -- helpers ----------------------------------------------------------
+    def _post(self, url: str, payload: dict) -> bool:
+        try:
+            resp = self.session.post(url, json=payload, timeout=15)
+            resp.raise_for_status()
+            # 各渠道返回格式不同，只要非 4xx/5xx 即视为成功。
+            return True
+        except Exception as exc:
+            print(f"[通知] ⚠️ 推送失败：{type(exc).__name__}：{exc}")
+            return False
+
+    # -- DingTalk ---------------------------------------------------------
+    def dingtalk(self, title: str, message: str) -> bool:
+        webhook = _env("Ocn__QuarkDrive_Dingtalk__Webhook")
+        if not webhook:
+            return False
+        secret = _env("Ocn__QuarkDrive_Dingtalk__Secret")
+        if secret:
+            timestamp, sign = _dingtalk_sign(secret)
+            sep = "&" if "?" in webhook else "?"
+            webhook = f"{webhook}{sep}timestamp={timestamp}&sign={sign}"
+        ok = self._post(
+            webhook,
+            {"msgtype": "markdown", "markdown": {"title": title, "text": message}},
+        )
+        if ok:
+            print("[通知] 📢 钉钉推送成功")
+        return ok
+
+    # -- 企业微信 ---------------------------------------------------------
+    def wecom(self, title: str, message: str) -> bool:
+        webhook = _env("Ocn__QuarkDrive_Wecom__Webhook")
+        if not webhook:
+            return False
+        # 只填 key 时自动补全默认域名。
+        if not webhook.startswith("http"):
+            webhook = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={webhook}"
+        ok = self._post(
+            webhook,
+            {"msgtype": "markdown", "markdown": {"content": f"**{title}**\n{message}"}},
+        )
+        if ok:
+            print("[通知] 📢 企业微信推送成功")
+        return ok
+
+    # -- PushPlus ---------------------------------------------------------
+    def pushplus(self, title: str, message: str) -> bool:
+        token = _env("Ocn__QuarkDrive_Pushplus__Token")
+        if not token:
+            return False
+        ok = self._post(
+            "https://www.pushplus.plus/send",
+            {"token": token, "title": title, "content": message, "template": "markdown"},
+        )
+        if ok:
+            print("[通知] 📢 PushPlus推送成功")
+        return ok
+
+    # -- Server酱 ---------------------------------------------------------
+    def serverchan(self, title: str, message: str) -> bool:
+        sendkey = _env("Ocn__QuarkDrive_Serverchan__Sendkey")
+        if not sendkey:
+            return False
+        # sctp 前缀走方糖专属通道。
+        url = (
+            f"https://{sendkey}.push.ft07.com/send"
+            if sendkey.startswith("sctp")
+            else f"https://sctapi.ftqq.com/{sendkey}.send"
+        )
+        ok = self._post(url, {"title": title, "desp": message})
+        if ok:
+            print("[通知] 📢 Server酱推送成功")
+        return ok
+
+    # -- Bark -------------------------------------------------------------
+    def bark(self, title: str, message: str) -> bool:
+        url = _env("Ocn__QuarkDrive_Bark__Url")
+        if not url:
+            return False
+        ok = self._post(url, {"title": title, "body": message})
+        if ok:
+            print("[通知] 📢 Bark推送成功")
+        return ok
+
+    # -- WxPusher ---------------------------------------------------------
+    def wxpusher(self, title: str, message: str) -> bool:
+        app_token = _env("Ocn__QuarkDrive_Wxpusher__AppToken")
+        uid = _env("Ocn__QuarkDrive_Wxpusher__Uid")
+        if not app_token or not uid:
+            return False
+        uids = [u.strip() for u in re.split(r"[,;，；]", uid) if u.strip()]
+        ok = self._post(
+            "https://wxpusher.zjiecode.com/api/send/message",
+            {
+                "appToken": app_token,
+                "content": f"{title}\n{message}",
+                "summary": title,
+                "contentType": 1,
+                "uids": uids,
+            },
+        )
+        if ok:
+            print("[通知] 📢 WxPusher推送成功")
+        return ok
+
+    # -- aggregate --------------------------------------------------------
+    def send_all(self, title: str, message: str) -> None:
+        """Fan out the report to every configured channel."""
+
+        self.dingtalk(title, message)
+        self.wecom(title, message)
+        self.pushplus(title, message)
+        self.serverchan(title, message)
+        self.bark(title, message)
+        self.wxpusher(title, message)
 
 
 def split_account_entries(raw_value: str | None) -> list[str]:
@@ -194,7 +340,7 @@ class Quark:
             raise QuarkAPIError("成长信息中缺少 cap_sign 字段")
 
         user = self.account["user"]
-        vip_label = "88VIP" if growth_info.get("88VIP") else "普通用户"
+        vip_label = "88VIP用户" if growth_info.get("88VIP") else "普通用户"
         total_capacity = growth_info.get("total_capacity", 0)
         composition = growth_info.get("cap_composition") or {}
         accumulated = composition.get("sign_reward", 0)
@@ -202,7 +348,7 @@ class Quark:
         target = cap_sign.get("sign_target", "?")
 
         lines = [
-            f"{vip_label} {user}",
+            f"【{vip_label}】 【{user}】",
             f"💾 网盘总容量：{self.convert_bytes(total_capacity)}，"
             f"签到累计容量：{self.convert_bytes(accumulated)}",
         ]
@@ -257,22 +403,38 @@ def main(
     failures = 0
 
     for index, entry in enumerate(entries, start=1):
-        heading = f"🙍🏻‍♂️ 第 {index} 个账号"
         try:
             account = parse_account(entry, index)
             result = quark_factory(account).do_sign()
-            results.append(f"{heading}\n{result}")
+            results.append(f"👤 第 {index} 个账号\n{result}")
         except (ConfigError, QuarkAPIError, KeyError, TypeError, ValueError) as exc:
             failures += 1
-            results.append(f"{heading}\n❌ {exc}")
+            results.append(f"👤 第 {index} 个账号\n❌ {exc}")
         except Exception as exc:  # Keep later accounts running on unexpected errors.
             failures += 1
-            results.append(f"{heading}\n❌ 未知错误：{type(exc).__name__}")
+            results.append(f"👤 第 {index} 个账号\n❌ 未知错误：{type(exc).__name__}")
 
-    summary = "\n\n".join(results)
-    send("夸克自动签到", summary)
+    success = len(entries) - failures
+    divider = "━" * 24
+    total = len(entries)
+    state = "账号正常" if failures == 0 else "有账号异常"
+    now = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
+    lines: list[str] = [f"✅ 夸克网盘签到完成 · {total}/{total} {state}"]
+    lines.append(divider)
+    lines.append("\n\n".join(results))
+    lines.append(divider)
+    lines.append(f"📊 合计：成功 {success} · 失败 {failures}")
+    lines.append(f"🕐 {now}")
+
+    report = "\n".join(lines)
+    print(f"\n{report}\n")
+
+    # 推送到所有已配置的通知渠道（配了哪个推哪个，互不影响）。
+    Notifier().send_all("夸克网盘签到", report)
+
     print(
-        f"\n----------执行完毕：成功 {len(entries) - failures}，失败 {failures}----------"
+        f"----------执行完毕：成功 {success}，失败 {failures}----------"
     )
     return 1 if failures else 0
 

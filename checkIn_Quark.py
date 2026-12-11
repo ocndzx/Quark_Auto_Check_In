@@ -349,7 +349,16 @@ class Quark:
             raise QuarkAPIError("成长信息中缺少 cap_sign 字段")
 
         user = self.account["user"]
-        vip_label = "88VIP用户" if growth_info.get("88VIP") else "普通用户"
+        member_type = str(growth_info.get("member_type") or "").upper()
+        member_labels = {
+            "SUPER_VIP": "SVIP",
+            "VIP": "VIP",
+        }
+        is_88vip = growth_info.get("88VIP") in (True, "true", "1", 1)
+        vip_label = member_labels.get(
+            member_type,
+            "88VIP" if is_88vip else "普通用户",
+        )
         total_capacity = growth_info.get("total_capacity", 0)
         composition = growth_info.get("cap_composition") or {}
         accumulated = composition.get("sign_reward", 0)
@@ -357,7 +366,7 @@ class Quark:
         target = cap_sign.get("sign_target", "?")
 
         lines = [
-            f"【{vip_label}】 【{user}】",
+            f"{vip_label} {user}",
             f"💾 网盘总容量：{self.convert_bytes(total_capacity)}，"
             f"签到累计容量：{self.convert_bytes(accumulated)}",
         ]

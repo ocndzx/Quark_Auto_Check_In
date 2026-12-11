@@ -98,7 +98,7 @@ class Notifier:
             webhook = f"{webhook}{sep}timestamp={timestamp}&sign={sign}"
         ok = self._post(
             webhook,
-            {"msgtype": "markdown", "markdown": {"title": title, "text": message}},
+            {"msgtype": "text", "text": {"content": f"{title}\n{message}"}},
         )
         if ok:
             print("[通知] 📢 钉钉推送成功")

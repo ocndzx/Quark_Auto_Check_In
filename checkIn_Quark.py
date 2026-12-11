@@ -71,7 +71,16 @@ class Notifier:
         try:
             resp = self.session.post(url, json=payload, timeout=15)
             resp.raise_for_status()
-            # 各渠道返回格式不同，只要非 4xx/5xx 即视为成功。
+            data = resp.json()
+            if isinstance(data, dict):
+                # 钉钉 / 企业微信等渠道：HTTP 200 但 errcode 非 0 仍表示失败。
+                if "errcode" in data and data["errcode"] not in (0, None):
+                    print(f"[通知] ⚠️ 推送被拒：errcode={data['errcode']}，{data.get('errmsg') or data.get('error') or data.get('message') or ''}")
+                    return False
+                # PushPlus / WxPusher 等：code 非 200/0 表示失败。
+                if "code" in data and data["code"] not in (200, 0, "0"):
+                    print(f"[通知] ⚠️ 推送被拒：code={data['code']}，{data.get('msg') or data.get('message') or data.get('error') or ''}")
+                    return False
             return True
         except Exception as exc:
             print(f"[通知] ⚠️ 推送失败：{type(exc).__name__}：{exc}")
